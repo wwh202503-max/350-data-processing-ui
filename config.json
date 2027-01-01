@@ -1,0 +1,8 @@
+{
+  "default_source": "",
+  "python_executable": "C:\\Program Files\\Python312\\python.exe",
+  "export_confirm_cells": 10000000,
+  "export_confirm_bytes": 500000000,
+  "auto_delay_max_seconds": null,
+  "max_member_memory_mb": 256
+}
