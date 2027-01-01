@@ -6,7 +6,7 @@ import math
 import os
 import tempfile
 from bisect import bisect_left
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
 from struct import unpack
@@ -50,6 +50,15 @@ class Archive(NamedTuple):
     segments: tuple[Segment, ...]
     points: tuple[Point, ...]
     sources: tuple["Archive", ...] = ()
+    parts: tuple["Archive", ...] = ()
+
+
+def archive_label(archive):
+    if not archive.parts:
+        return archive.path.name
+    if len(archive.parts) <= 3:
+        return " + ".join(part.path.name for part in archive.parts)
+    return f"{archive.parts[0].path.name} … {archive.parts[-1].path.name}（共 {len(archive.parts)} 天）"
 
 
 class Trace(NamedTuple):
@@ -108,28 +117,114 @@ def validate_archive_range(archive, start, end):
         raise ValueError("查询时段位于归档分段缺口内，请调整查询时段。")
 
 
+def _find_day_archive(folder, day):
+    zip_path = folder / (day.strftime("%Y%m%d") + ".zip")
+    if zip_path.is_file():
+        return zip_path
+    dir_path = folder / day.strftime("%Y%m%d")
+    if dir_path.is_dir():
+        return dir_path
+    return None
+
+
+def stitch_archives(archives):
+    ordered = sorted(archives, key=lambda item: item.segments[0].start)
+    if len(ordered) == 1:
+        return ordered[0]
+    for previous, current in zip(ordered, ordered[1:]):
+        if previous.segments[-1].end >= current.segments[0].start:
+            raise ValueError(
+                f"跨天归档 {previous.path.name} 与 {current.path.name} 的时间范围存在重叠，无法连续拼接。")
+    common_maps = [{point.name: point.period_ms for point in item.points} for item in ordered[1:]]
+    common_points = tuple(
+        point for point in ordered[0].points
+        if all(mapping.get(point.name) == point.period_ms for mapping in common_maps)
+    )
+    if not common_points:
+        raise ValueError("所选跨天归档没有采样周期一致的共同测点，无法连续拼接。")
+    segments = tuple(seg for item in ordered for seg in item.segments)
+    if ordered[0].kind == "mixed":
+        analog = stitch_archives([item.sources[0] for item in ordered])
+        digital = stitch_archives([item.sources[1] for item in ordered])
+        return Archive(ordered[0].path, "mixed", segments, common_points,
+                       (analog, digital), tuple(ordered))
+    return Archive(ordered[0].path, ordered[0].kind, segments, common_points, (), tuple(ordered))
+
+
+def _check_part_points(part, names, reference_periods):
+    by_name = {point.name: point for point in part.points}
+    missing = [name for name in names if name not in by_name]
+    if missing:
+        raise ValueError(f"对应归档 {part.path.name} 中缺少所选测点："
+                         + "、".join(sorted(missing)[:5]) + "。请核对该日测点配置。")
+    for name in names:
+        expected = reference_periods.get(name)
+        actual = by_name[name].period_ms
+        if expected is not None and actual != expected:
+            raise ValueError(f"归档 {part.path.name} 中测点 {name} 的采样周期（{actual / 1000:g} 秒）"
+                             f"与前一日（{expected / 1000:g} 秒）不一致，无法直接拼接。")
+
+
 def archive_for_period(archive, names, start, end, cancel):
-    """Resolve a same-folder dated ZIP only when the loaded archive cannot cover the query."""
+    """Resolve a same-folder dated ZIP or stitch consecutive daily archives when needed."""
     check_cancel(cancel)
     try:
         validate_archive_range(archive, start, end)
         return archive
-    except ValueError:
+    except ValueError as original_error:
         first_day = datetime.fromtimestamp(start / 1000, LOCAL_TZ).date()
         last_day = datetime.fromtimestamp(end / 1000, LOCAL_TZ).date()
-        if first_day != last_day:
-            raise
-        candidate = archive.path.parent / (first_day.strftime("%Y%m%d") + ".zip")
-        if not candidate.is_file() or candidate.resolve() == archive.path:
-            raise
-    replacement = open_archive(candidate, archive.kind)
-    check_cancel(cancel)
-    validate_archive_range(replacement, start, end)
-    missing = set(names) - {point.name for point in replacement.points}
-    if missing:
-        raise ValueError(f"对应归档 {replacement.path.name} 中缺少所选测点："
-                         + "、".join(sorted(missing)[:5]) + "。请核对该日测点配置。")
-    return replacement
+        folder = archive.path.parent
+        if first_day == last_day:
+            candidate = _find_day_archive(folder, first_day)
+            if candidate is None or candidate.resolve() == archive.path:
+                raise
+            replacement = open_archive(candidate, archive.kind)
+            check_cancel(cancel)
+            validate_archive_range(replacement, start, end)
+            _check_part_points(replacement, names, {})
+            return replacement
+        span_days = (last_day - first_day).days + 1
+        if span_days > 31:
+            raise ValueError(f"跨天查询最多支持连续拼接 31 天归档（当前跨度 {span_days} 天）。") from original_error
+        loaded_first = archive.segments[0].start * 1000
+        loaded_last = (archive.segments[-1].end + 1) * 1000 - 1
+        collected = []
+        seen_paths = set()
+        missing_days = []
+        current_day = first_day
+        while current_day <= last_day:
+            check_cancel(cancel)
+            candidate = _find_day_archive(folder, current_day)
+            day_start = int(datetime.combine(current_day, time(0, 0), LOCAL_TZ).timestamp()) * 1000
+            day_end = day_start + 86_400_000 - 1
+            if candidate is not None and candidate.resolve() == archive.path:
+                part = archive
+            elif candidate is not None:
+                part = open_archive(candidate, archive.kind)
+            elif loaded_first <= day_end and loaded_last >= day_start:
+                part = archive
+            else:
+                missing_days.append(current_day.strftime("%Y%m%d.zip"))
+                current_day += timedelta(days=1)
+                continue
+            if part.path not in seen_paths:
+                seen_paths.add(part.path)
+                collected.append(part)
+            current_day += timedelta(days=1)
+        if missing_days:
+            raise ValueError(
+                f"{original_error}\n"
+                f"尝试跨天拼接时缺少以下同目录归档：{', '.join(missing_days[:5])}"
+                + (f" 等共 {len(missing_days)} 个文件。" if len(missing_days) > 5 else "。")
+            ) from original_error
+        stitched = stitch_archives(collected)
+        check_cancel(cancel)
+        reference_periods = {point.name: point.period_ms for point in stitched.parts[0].points} if stitched.parts else {}
+        for part in stitched.parts or (stitched,):
+            _check_part_points(part, names, reference_periods)
+        validate_archive_range(stitched, start, end)
+        return stitched
 
 
 def selected_points(archive, names):
@@ -175,7 +270,17 @@ def analog_groups(source, segment, points):
     return result
 
 
+def _points_in_order(archive, points):
+    by_name = {point.name: point for point in archive.points}
+    return [by_name[point.name] for point in points]
+
+
 def analog_export(archive, points, start, end, step, quality, cancel):
+    if getattr(archive, "parts", ()):
+        for part in archive.parts:
+            if any(intersects(segment, start, end) for segment in part.segments):
+                yield from analog_export(part, _points_in_order(part, points), start, end, step, quality, cancel)
+        return
     width = 2 if quality else 1
     with open_input(archive.path) as files:
         for segment in archive.segments:
@@ -213,6 +318,21 @@ def analog_export(archive, points, start, end, step, quality, cancel):
 
 
 def digital_data(archive, points, start, end, cancel, progress):
+    if getattr(archive, "parts", ()):
+        all_snapshots = []
+        all_events = []
+        total_parts = len(archive.parts)
+        for idx, part in enumerate(archive.parts):
+            check_cancel(cancel)
+            part_points = _points_in_order(part, points)
+            snaps, evts = digital_data(
+                part, part_points, start, end, cancel,
+                lambda fraction, text, i=idx: progress((i + fraction) / total_parts, f"[{part.path.name}] {text}"),
+            )
+            all_snapshots.extend(snaps)
+            all_events.extend(evts)
+        all_events.sort(key=lambda event: event[0])
+        return all_snapshots, all_events
     indices = {point.name: index for index, point in enumerate(archive.points)}
     columns = {indices[point.name]: col for col, point in enumerate(points)}
     earliest = next((s.start for s in archive.segments if intersects(s, start, end)), end // 1000 + 1)
@@ -394,6 +514,17 @@ def save_export(archive, names, start, end, step, quality, fmt, output, cancel, 
 
 
 def analog_history(archive, points, start, end, traces, cancel, progress):
+    if getattr(archive, "parts", ()):
+        active_parts = [part for part in archive.parts if any(intersects(seg, start, end) for seg in part.segments)]
+        total_parts = max(1, len(active_parts))
+        for idx, part in enumerate(active_parts):
+            check_cancel(cancel)
+            part_points = _points_in_order(part, points)
+            analog_history(
+                part, part_points, start, end, traces, cancel,
+                lambda fraction, text, i=idx, p=part: progress((i + fraction) / total_parts, f"[{p.path.name}] {text}"),
+            )
+        return
     segments = [seg for seg in archive.segments if intersects(seg, start, end)]
     with open_input(archive.path) as files:
         for index, segment in enumerate(segments):

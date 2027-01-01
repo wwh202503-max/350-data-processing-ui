@@ -6,10 +6,11 @@ from io import BytesIO
 from tkinter import messagebox, ttk
 from unicodedata import normalize
 
-from archive_ops import Trace, stamp_text, validate_archive_range
+from archive_ops import Trace, archive_for_period, archive_label, stamp_text
 from history_chart import COLORS, OVERLAY_DASH, HistoryChart
+from macs_decoder import LOCAL_TZ
 from model_math import one_decimal, three_significant
-from app_support import query_bounds, logger
+from app_support import format_range_fields, logger, query_bounds
 
 
 MODEL_LINE_WIDTH = 2.5
@@ -107,7 +108,9 @@ class IdentificationPage(ttk.Frame):
         settings.grid(row=0, column=0, sticky="ns", padx=(0, 10))
         settings.columnconfigure(1, weight=1)
         self.caption(settings, "辨识设置", "Title.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(2, 8))
+            row=0, column=0, columnspan=2, sticky="w", pady=(2, 8))
+        self.app.button(settings, "互换 x/y", self.swap_points, lock=True).grid(
+            row=0, column=2, sticky="e", pady=(2, 8))
         for row, title, label, is_input in ((1, "控制量 x", self.input_label, True),
                                             (3, "被控量 y", self.output_label, False)):
             self.caption(settings, title).grid(row=row, column=0, columnspan=2, sticky="w")
@@ -168,6 +171,7 @@ class IdentificationPage(ttk.Frame):
         plot_title.grid(row=0, column=0, sticky="ew")
         self.caption(plot_title, "辨识与同区间仿真", "Title.TLabel").pack(side="left")
         self.app.button(plot_title, "复位缩放", lambda: self.chart.reset_view()).pack(side="right")
+        self.app.button(plot_title, "套用缩放时段", self.apply_chart_range, lock=True).pack(side="right", padx=(0, 6))
         self.legend = ttk.Frame(plot_title, style="Card.TFrame")
         self.legend.pack(side="right", padx=(10, 18))
         for index, caption in enumerate(("控制量", "实际输出", "估计输出")):
@@ -223,11 +227,47 @@ class IdentificationPage(ttk.Frame):
         self.end.set(self.app.end.get())
 
     def source_changed(self):
-        self.input_point = self.output_point = None
-        self.input_label.set("")
-        self.output_label.set("")
+        archive = self.app.archive
+        by_name = {point.name: point for point in archive.points} if archive is not None else {}
+        if self.input_point is not None and self.input_point.name in by_name:
+            self.set_point(True, by_name[self.input_point.name])
+        else:
+            self.input_point = None
+            self.input_label.set("")
+        if self.output_point is not None and self.output_point.name in by_name:
+            self.set_point(False, by_name[self.output_point.name])
+        else:
+            self.output_point = None
+            self.output_label.set("")
         self.copy_range()
         self.clear_result()
+
+    def swap_points(self):
+        if self.input_point is None and self.output_point is None:
+            return
+        self.input_point, self.output_point = self.output_point, self.input_point
+        self.input_label.set(self.input_point.label if self.input_point else "")
+        self.output_label.set(self.output_point.label if self.output_point else "")
+        self.app.status.set("已互换控制量 x 与被控量 y")
+
+    def apply_chart_range(self):
+        if self.chart.view is None:
+            messagebox.showinfo("套用缩放时段", "请先运行辨识并拖动选区或滚轮缩放曲线，再套用当前视窗时段。",
+                                parent=self.app.root)
+            return
+        day_text, start_text, end_text = format_range_fields(*self.chart.view, LOCAL_TZ)
+        self.day.set(day_text)
+        self.start.set(start_text)
+        self.end.set(end_text)
+        self.app.status.set(f"已将辨识时段设为当前曲线视窗：{day_text} {start_text} 至 {end_text}")
+
+    def receive_from_history(self, input_point, output_point, range_fields):
+        self.set_point(True, input_point)
+        self.set_point(False, output_point)
+        day_text, start_text, end_text = range_fields
+        self.day.set(day_text)
+        self.start.set(start_text)
+        self.end.set(end_text)
 
     def clear_result(self):
         self.result = None
@@ -326,7 +366,6 @@ class IdentificationPage(ttk.Frame):
                 raise ValueError("控制量和被控量须选择不同的测点。")
             start, end = query_bounds(self.day.get(), self.start.get(), self.end.get(),
                                       self.parse_clock, self.to_milliseconds)
-            validate_archive_range(archive, start, end)
             if start >= end:
                 raise ValueError("结束时间须晚于开始时间。")
             interval_text = self.interval.get().strip()
@@ -355,9 +394,10 @@ class IdentificationPage(ttk.Frame):
                 from model_math import model_formulas
             except ImportError as error:
                 raise ValueError("模型辨识需要 NumPy 和 SciPy。请通过一键启动脚本启动项目自带运行环境。") from error
+            resolved = archive_for_period(archive, (input_point.name, output_point.name), start, end, cancel)
             settings = Settings(order=order, delay=delay, interval_ms=step,
                                 simulation_check=simulation_check, gain_sign=gain_sign)
-            result = identify_archive(archive, input_point.name, output_point.name, start, end, settings,
+            result = identify_archive(resolved, input_point.name, output_point.name, start, end, settings,
                                       cancel, progress)
             formulas = model_formulas(result)
             times = result.times.tolist()
@@ -383,7 +423,9 @@ class IdentificationPage(ttk.Frame):
                     logger.exception("Could not render %s formula", name)
                     images[name] = b""
             from identification import residual_diagnostics
-            return result, model_text(result), formulas, chart, images, residual_diagnostics(result)
+            source_note = (f"已跨天拼接 {archive_label(resolved)}" if resolved.parts
+                           else f"已按日期读取 {resolved.path.name}" if resolved.path != archive.path else "")
+            return result, model_text(result), formulas, chart, images, residual_diagnostics(result), source_note
 
         self.clear_result()
         self.app.run_job("正在读取辨识数据", work, lambda result: self.show_result(
@@ -391,7 +433,7 @@ class IdentificationPage(ttk.Frame):
 
     def show_result(self, model, input_point, output_point):
         from identification import PAPER, offset_diagnostics
-        result, equations, formulas, chart, images, residual_note = model
+        result, equations, formulas, chart, images, residual_note, source_note = model
         self.result = result
         times = chart[0].times
         self.chart.show(chart, times[0], times[-1], groups=((0,), (1, 2)))
@@ -495,7 +537,8 @@ class IdentificationPage(ttk.Frame):
         self.write_model("\n".join(display_notes))
         self.copy_text = context + top + formulas.physical_values + "\n" + "\n".join(display_notes) + "\n\n" + diagnostics
         self.copy_button.state(["!disabled"])
-        self.app.status.set("模型辨识完成" if result.continuous is not None else "已显示辨识诊断，连续传函不可用")
+        base_status = "模型辨识完成" if result.continuous is not None else "已显示辨识诊断，连续传函不可用"
+        self.app.status.set(f"{source_note} · {base_status}" if source_note else base_status)
 
     def write_model(self, text):
         self.model_box.configure(state="normal")

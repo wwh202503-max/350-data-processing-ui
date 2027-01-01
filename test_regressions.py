@@ -429,5 +429,175 @@ class CalibrationFeasibilityTests(unittest.TestCase):
                 identify(times, u, y, 1000, Settings(delay=30, gain_sign=-1),
                          threading.Event(), lambda *args: None, first=31)
 
+class MultiDayStitchTests(unittest.TestCase):
+    def make_day(self, folder, day_str, day_start_s, points):
+        from archive_ops import Archive
+        from macs_decoder import Segment, SourceFile
+        path = folder / f"{day_str}.zip"
+        path.touch()
+        return Archive(path, "analog",
+                       (Segment(day_start_s, day_start_s + 86399, SourceFile(f"{day_str}.dat", f"{day_str}.dat", 1)),),
+                       points)
+
+    def test_cross_day_stitches_consecutive_archives_and_exports_continuously(self):
+        from datetime import date
+        d1_start = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("00:00:00")) // 1000
+        d2_start = d1_start + 86400
+        points = (ops.Point("A.AV", 1000, "主汽压"),)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            a1 = self.make_day(folder, "20261124", d1_start, points)
+            a2 = self.make_day(folder, "20261125", d2_start, points)
+            q_start = (d1_start + 86398) * 1000
+            q_end = (d2_start + 1) * 1000
+            with patch.object(ops, "open_archive", return_value=a2) as loader:
+                stitched = ops.archive_for_period(a1, ("A.AV",), q_start, q_end, threading.Event())
+            loader.assert_called_once_with(a2.path, "analog")
+            self.assertEqual(len(stitched.parts), 2)
+            self.assertEqual(len(stitched.segments), 2)
+            self.assertEqual(ops.archive_label(stitched), "20261124.zip + 20261125.zip")
+
+            # Verify analog_export iterates both parts in chronological order.
+            day_data = {
+                a1.path: b"".join(pack("<fH", float(i), 0) for i in range(86400)),
+                a2.path: b"".join(pack("<fH", float(100000 + i), 0) for i in range(86400)),
+            }
+            @contextmanager
+            def fake_open(path):
+                class Files:
+                    def open(self, _):
+                        return io.BytesIO(day_data[path])
+                    @contextmanager
+                    def buffer(self, stream, entry, check):
+                        check()
+                        yield stream.getvalue()
+                yield Files()
+
+            with patch.object(ops, "open_input", fake_open), \
+                 patch.object(ops, "analog_groups", return_value=[(1000, [(0, 0)])]):
+                rows = list(ops.analog_export(stitched, points, q_start, q_end, 1000, False, threading.Event()))
+                traces = ops.query_history(stitched, ("A.AV",), q_start, q_end, threading.Event(), lambda *_: None)
+            self.assertEqual([stamp for stamp, _ in rows], [q_start, q_start + 1000, q_start + 2000, q_end])
+            self.assertEqual([vals[0] for _, vals in rows], ["86398", "86399", "100000", "100001"])
+            self.assertEqual(traces[0].times, [q_start, q_start + 1000, q_start + 2000, q_end])
+            self.assertEqual(traces[0].values, [86398.0, 86399.0, 100000.0, 100001.0])
+
+    def test_cross_day_reports_missing_archive_filename(self):
+        from datetime import date
+        d1_start = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("00:00:00")) // 1000
+        points = (ops.Point("A.AV", 1000),)
+        with tempfile.TemporaryDirectory() as folder:
+            a1 = self.make_day(Path(folder), "20261124", d1_start, points)
+            q_start = (d1_start + 86000) * 1000
+            q_end = (d1_start + 86400 + 600) * 1000
+            with self.assertRaisesRegex(ValueError, "20261125\\.zip"):
+                ops.archive_for_period(a1, ("A.AV",), q_start, q_end, threading.Event())
+
+
+class WorkflowLinkageTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.geometry("1100x780")
+
+    def tearDown(self):
+        if self.root.winfo_exists():
+            for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+                self.root.tk.call("after", "cancel", timer)
+            self.root.destroy()
+
+    def test_chart_zoom_sync_point_groups_and_send_to_identification(self):
+        from datetime import date
+        from archive_ops import Archive, Point
+        from macs_decoder import Segment, SourceFile
+
+        with patch.object(HMI, "load_point_groups", return_value={}), \
+             patch.object(HMI, "save_point_groups") as saver:
+            app = HMI.App(self.root, Path("missing.zip"))
+            start_s = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("00:00:00")) // 1000
+            archive = Archive(
+                Path("20261124.zip").resolve(), "analog",
+                (Segment(start_s, start_s + 86399, SourceFile("s", "s", 1)),),
+                (Point("COAL.AV", 1000, "给煤量"), Point("TEMP.AV", 4000, "主汽温"), Point("LOAD.AV", 1000, "负荷")),
+            )
+            app.loaded_source(archive)
+
+            # 1. Save and re-apply a point group.
+            app.toggle_row("0")  # COAL.AV
+            app.toggle_row("1")  # TEMP.AV
+            with patch.object(HMI.simpledialog, "askstring", return_value="主汽温组"):
+                app.save_point_group()
+            saver.assert_called_once()
+            self.assertEqual(app.point_groups["主汽温组"], ["COAL.AV", "TEMP.AV"])
+
+            app.clear_points()
+            self.assertEqual(app.selected, set())
+            app.apply_point_group("主汽温组")
+            self.assertEqual(app.selected, {"COAL.AV", "TEMP.AV"})
+            self.assertEqual(app.selected_order, ["COAL.AV", "TEMP.AV"])
+
+            # 2. Chart zoom range sync (including cross-day view).
+            zoom_start = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("23:30:00"))
+            zoom_end = HMI.timestamp_ms(date(2026, 11, 25), HMI.text_input_clock("00:15:00"))
+            app.chart.home = (start_s * 1000, (start_s + 86399) * 1000)
+            app.chart.view = (zoom_start, zoom_end)
+            app.apply_chart_range()
+            self.assertEqual(app.day.get(), "2026-11-24")
+            self.assertEqual(app.start.get(), "23:30:00")
+            self.assertEqual(app.end.get(), "2026-11-25 00:15:00")
+
+            # 3. Cross-tab send to identification + swap x/y + identification chart zoom sync.
+            app.send_to_identification()
+            self.assertEqual(app.identification.input_point.name, "COAL.AV")
+            self.assertEqual(app.identification.output_point.name, "TEMP.AV")
+            self.assertEqual(app.identification.day.get(), "2026-11-24")
+            self.assertEqual(app.identification.start.get(), "23:30:00")
+            self.assertEqual(app.identification.end.get(), "2026-11-25 00:15:00")
+            self.assertEqual(app.tabs.select(), str(app.identification))
+
+            app.identification.swap_points()
+            self.assertEqual(app.identification.input_point.name, "TEMP.AV")
+            self.assertEqual(app.identification.output_point.name, "COAL.AV")
+
+            id_start = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("23:40:00"))
+            id_end = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("23:55:00"))
+            app.identification.chart.view = (id_start, id_end)
+            app.identification.apply_chart_range()
+            self.assertEqual(app.identification.start.get(), "23:40:00")
+            self.assertEqual(app.identification.end.get(), "23:55:00")
+
+    def test_multi_zip_selection_loads_stitched_archive(self):
+        from datetime import date
+        from archive_ops import Archive, Point
+        from macs_decoder import Segment, SourceFile
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            p1, p2 = (folder / "20261124.zip").resolve(), (folder / "20261125.zip").resolve()
+            p1.touch(); p2.touch()
+            d1_s = HMI.timestamp_ms(date(2026, 11, 24), HMI.text_input_clock("00:00:00")) // 1000
+            d2_s = d1_s + 86400
+            a1 = Archive(p1, "analog", (Segment(d1_s, d1_s + 86399, SourceFile("a", "a", 1)),),
+                         (Point("A.AV", 1000, "主汽压"), Point("ONLY1.AV", 1000)))
+            a2 = Archive(p2, "analog", (Segment(d2_s, d2_s + 86399, SourceFile("b", "b", 1)),),
+                         (Point("A.AV", 1000, "主汽压"), Point("ONLY2.AV", 1000)))
+
+            app = HMI.App(self.root, Path("missing.zip"))
+            with patch.object(HMI.filedialog, "askopenfilenames", return_value=(str(p2), str(p1))), \
+                 patch.object(HMI, "open_archive", side_effect=lambda path, kind: a1 if path == p1 else a2):
+                app.choose_zip()
+                import time
+                deadline = time.monotonic() + 3
+                while app.archive is None and time.monotonic() < deadline:
+                    self.root.update()
+                    time.sleep(0.01)
+            self.assertIsNotNone(app.archive)
+            self.assertEqual(len(app.archive.parts), 2)
+            self.assertEqual([p.name for p in app.archive.points], ["A.AV"])
+            self.assertEqual(app.day.get(), "2026-11-24")
+            self.assertEqual(app.end.get(), "2026-11-25 23:59:59")
+            self.assertIn("跨天拼接", app.source_info.get())
+            self.assertIs(app.current_archive(), app.archive)
+
+
 if __name__ == "__main__":
     unittest.main()

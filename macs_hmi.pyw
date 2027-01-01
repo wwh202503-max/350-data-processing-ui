@@ -14,11 +14,14 @@ from datetime import datetime, time
 from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from unicodedata import normalize
 
-from archive_ops import MAX_HISTORY_POINTS, Cancelled, check_cancel, open_archive, query_history, save_export, export_estimate, archive_for_period, validate_archive_range
-from app_support import CONFIG, STATE, LOG_FILE, logger, save_state, friendly_error, query_bounds
+from archive_ops import (MAX_HISTORY_POINTS, Cancelled, archive_for_period, archive_label,
+                         check_cancel, export_estimate, open_archive, query_history,
+                         save_export, stitch_archives, validate_archive_range)
+from app_support import (CONFIG, LOG_FILE, STATE, format_range_fields, friendly_error,
+                         load_point_groups, logger, query_bounds, save_point_groups, save_state)
 from history_chart import HistoricalPlot, trace_levels
 from identification_ui import IdentificationPage
 from macs_decoder import LOCAL_TZ
@@ -68,6 +71,21 @@ def is_archive_path(path):
     return path.is_dir() or (path.suffix.lower() == ".zip" and path.is_file())
 
 
+def parse_source_paths(raw):
+    if isinstance(raw, Path):
+        return [raw]
+    parts = [item.strip().strip('"') for item in str(raw).split(";") if item.strip().strip('"')]
+    return [Path(item) for item in parts]
+
+
+def archive_source_key(archive):
+    if archive is None:
+        return None
+    if archive.parts:
+        return tuple(part.path for part in archive.parts)
+    return (archive.path,)
+
+
 def style_widgets(root):
     root.option_add("*Font", (UI_FONT, 10))
     style = ttk.Style(root)
@@ -113,6 +131,8 @@ class App:
         style_widgets(root)
         self.archive = None
         self.selected = set()
+        self.selected_order = []
+        self.point_groups = load_point_groups()
         self.filtered = []
         self.search_keys = []
         self.page = 0
@@ -124,16 +144,18 @@ class App:
         self.lock_controls = []
 
         raw_source = default_input if default_input is not None else (STATE.get("source") or CONFIG.get("default_source", ""))
-        default_path = Path(raw_source) if str(raw_source).strip() else None
-        if default_path is not None and default_path.suffix.lower() == ".zip" and not default_path.exists():
-            default_path = default_path.with_suffix("")
-        self.source = tk.StringVar(value=str(default_path) if (default_path is not None and is_archive_path(default_path)) else "")
+        initial_paths = parse_source_paths(raw_source) if str(raw_source).strip() else []
+        if len(initial_paths) == 1 and initial_paths[0].suffix.lower() == ".zip" and not initial_paths[0].exists():
+            initial_paths[0] = initial_paths[0].with_suffix("")
+        valid_initial = bool(initial_paths) and all(is_archive_path(p) for p in initial_paths)
+        self.source = tk.StringVar(value="; ".join(str(p) for p in initial_paths) if valid_initial else "")
         self.kind = tk.StringVar(value=STATE.get("kind", "模拟量") if STATE.get("kind", "模拟量") in KINDS else "模拟量")
         self.day = tk.StringVar()
         self.start = tk.StringVar(value="00:00:00")
         self.end = tk.StringVar(value="19:00:00")
         self.search = tk.StringVar()
         self.selected_only = tk.BooleanVar()
+        self.group_name = tk.StringVar()
         self.format = tk.StringVar(value=STATE.get("format", "CSV") if STATE.get("format", "CSV") in {"CSV", "TSV"} else "CSV")
         self.interval = tk.StringVar(value=STATE.get("interval", ORIGINAL))
         self.quality = tk.BooleanVar(value=STATE.get("quality", False))
@@ -189,7 +211,7 @@ class App:
         source_entry = self.entry(source_panel, self.source, lock=True)
         source_entry.grid(row=0, column=1, sticky="ew")
         source_entry.bind("<Return>", lambda event: self.load_source())
-        self.button(source_panel, "选 ZIP…", self.choose_zip, lock=True).grid(row=0, column=2, padx=(8, 4))
+        self.button(source_panel, "选 ZIP(可多选)…", self.choose_zip, lock=True).grid(row=0, column=2, padx=(8, 4))
         self.button(source_panel, "选目录…", self.choose_source, lock=True).grid(row=0, column=3, padx=(0, 8))
         self.label(source_panel, "数据类型").grid(row=0, column=4, padx=(8, 7))
         kind = ttk.Combobox(source_panel, textvariable=self.kind, state="readonly",
@@ -232,7 +254,7 @@ class App:
         panel = ttk.Frame(master, padding=13, style="Card.TFrame")
         panel.grid(row=0, column=0, padx=(0, 10), sticky="nsew")
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(3, weight=1)
+        panel.rowconfigure(4, weight=1)
         heading = ttk.Frame(panel, style="Card.TFrame")
         heading.grid(row=0, column=0, sticky="ew", pady=(0, 9))
         self.label(heading, "测点查询", "Title.TLabel").pack(side="left")
@@ -242,14 +264,24 @@ class App:
         self.label(search, "变量名或点名").pack(side="left", padx=(0, 8))
         self.entry(search, self.search, width=23).pack(side="left", fill="x", expand=True)
         commands = ttk.Frame(panel, style="Card.TFrame")
-        commands.grid(row=2, column=0, sticky="ew", pady=8)
+        commands.grid(row=2, column=0, sticky="ew", pady=(8, 4))
         ttk.Checkbutton(commands, text="仅看已选", variable=self.selected_only,
                         command=self.reset_filter, style="Card.TCheckbutton").pack(side="left")
         self.button(commands, "全选筛选结果", self.select_filtered).pack(side="left", padx=(10, 4))
         self.button(commands, "清空", self.clear_points).pack(side="right")
 
+        groups_bar = ttk.Frame(panel, style="Card.TFrame")
+        groups_bar.grid(row=3, column=0, sticky="ew", pady=(0, 7))
+        self.label(groups_bar, "测点组").pack(side="left", padx=(0, 6))
+        self.group_combo = ttk.Combobox(groups_bar, textvariable=self.group_name, state="readonly", width=11)
+        self.group_combo.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.group_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_point_group())
+        self.button(groups_bar, "保存", self.save_point_group).pack(side="left", padx=(0, 4))
+        self.button(groups_bar, "删除", self.delete_point_group).pack(side="left")
+        self.refresh_group_choices()
+
         table_frame = ttk.Frame(panel, style="Card.TFrame")
-        table_frame.grid(row=3, column=0, sticky="nsew")
+        table_frame.grid(row=4, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
         self.table = ttk.Treeview(table_frame, columns=("check", "tag", "period"), show="headings",
@@ -271,7 +303,7 @@ class App:
         self.table.bind("<Motion>", lambda event: self.show_point(self.table.identify_row(event.y)))
 
         details = ttk.Frame(panel, height=52, style="Card.TFrame")
-        details.grid(row=4, column=0, sticky="ew", pady=(5, 0))
+        details.grid(row=5, column=0, sticky="ew", pady=(5, 0))
         details.pack_propagate(False)
         full_label = self.label(details, "", "Hint.TLabel", textvariable=self.point_info,
                                 wraplength=310, justify="left")
@@ -279,7 +311,7 @@ class App:
         details.bind("<Configure>", lambda event: full_label.configure(wraplength=max(1, event.width)))
 
         paging = ttk.Frame(panel, style="Card.TFrame")
-        paging.grid(row=5, column=0, sticky="ew", pady=(3, 0))
+        paging.grid(row=6, column=0, sticky="ew", pady=(3, 0))
         self.previous = self.button(paging, "上一页", lambda: self.move_page(-1))
         self.previous.pack(side="left")
         self.next = self.button(paging, "下一页", lambda: self.move_page(1))
@@ -313,6 +345,8 @@ class App:
             field.pack(side="left", padx=(0, 10))
             field.bind("<Return>", lambda event: self.plot_selected())
         self.button(span, "归档全段", self.reset_query_range, lock=True).pack(side="left")
+        self.button(span, "套用缩放时段", self.apply_chart_range, lock=True).pack(side="left", padx=(6, 0))
+        self.button(span, "送入模型辨识", self.send_to_identification, lock=True).pack(side="left", padx=(6, 0))
 
         self.chart = HistoricalPlot(panel, MAX_HISTORY_POINTS)
         self.chart.grid(row=2, column=0, sticky="nsew")
@@ -365,9 +399,9 @@ class App:
             f"日志文件 {LOG_FILE}", parent=self.root)
 
     def source_dialog_directory(self):
-        initial = self.source.get().strip().strip('"')
-        if initial:
-            path = Path(initial)
+        paths = parse_source_paths(self.source.get())
+        if paths:
+            path = paths[0]
             if path.is_dir():
                 return str(path)
             if path.parent.is_dir():
@@ -375,10 +409,12 @@ class App:
         return str(FOLDER)
 
     def choose_zip(self):
-        location = filedialog.askopenfilename(parent=self.root, title="选择历史归档 ZIP",
-                                               initialdir=self.source_dialog_directory(),
-                                               filetypes=(("ZIP", "*.zip"),))
-        self.set_source(location)
+        locations = filedialog.askopenfilenames(
+            parent=self.root, title="选择历史归档 ZIP（按住 Ctrl/Shift 可多选跨天拼接）",
+            initialdir=self.source_dialog_directory(),
+            filetypes=(("ZIP", "*.zip"),))
+        if locations:
+            self.set_source("; ".join(locations))
 
     def choose_source(self):
         location = filedialog.askdirectory(parent=self.root, title="选择历史归档目录",
@@ -394,31 +430,49 @@ class App:
     def load_source(self):
         if self.cancel is not None:
             return
-        raw = self.source.get().strip().strip('"')
-        if not raw or not is_archive_path(Path(raw)):
-            messagebox.showerror("数据来源", "请选择有效的历史 ZIP 或解压目录。", parent=self.root)
+        paths = parse_source_paths(self.source.get())
+        if not paths or not all(is_archive_path(p) for p in paths):
+            messagebox.showerror("数据来源", "请选择有效的历史 ZIP（支持多选）或解压目录。", parent=self.root)
             return
-        path = Path(raw).resolve()
+        resolved = []
+        for path in paths:
+            item = path.resolve()
+            if item not in resolved:
+                resolved.append(item)
         kind = KINDS[self.kind.get()]
-        def load(cancel, _report):
-            archive = open_archive(path, kind)
+
+        def load(cancel, report):
+            if len(resolved) == 1:
+                archive = open_archive(resolved[0], kind)
+                check_cancel(cancel)
+                return archive
+            parts = []
+            for idx, item in enumerate(resolved):
+                check_cancel(cancel)
+                report(idx / len(resolved), f"正在读取跨天归档 {idx + 1}/{len(resolved)}：{item.name}")
+                parts.append(open_archive(item, kind))
             check_cancel(cancel)
-            return archive
+            return stitch_archives(parts)
 
         self.run_job("正在读取测点目录", load, self.loaded_source)
 
     def loaded_source(self, archive):
-        old_path = self.archive.path if self.archive else None
+        old_key = archive_source_key(self.archive)
+        new_key = archive_source_key(archive)
         self.archive = archive
         self.search_keys = [normalize("NFKC", point.label).casefold() for point in archive.points]
-        self.source.set(str(archive.path))
-        if old_path is not None and old_path != archive.path:
+        source_text = "; ".join(str(part.path) for part in archive.parts) if archive.parts else str(archive.path)
+        self.source.set(source_text)
+        if old_key is not None and old_key != new_key:
             self.output.set("")
-        keep = old_path == archive.path and archive.kind == "mixed"
+        keep = old_key == new_key and archive.kind == "mixed"
         if keep:
-            self.selected.intersection_update(p.name for p in archive.points)
+            valid = {p.name for p in archive.points}
+            self.selected.intersection_update(valid)
+            self.selected_order = [name for name in self.selected_order if name in self.selected]
         else:
             self.selected.clear()
+            self.selected_order.clear()
         self.selected_only.set(False)
         self.search.set("")
         self.reset_filter()
@@ -426,8 +480,8 @@ class App:
         self.hint.set("拖动选区或滚轮缩放，悬停查看数值")
         if not keep:
             self.reset_query_range()
-        if (not getattr(self, "_restored_query", False)
-                and Path(STATE.get("source", "")).resolve() == archive.path):
+        saved_paths = tuple(p.resolve() for p in parse_source_paths(STATE.get("source", "")))
+        if not getattr(self, "_restored_query", False) and saved_paths == new_key:
             try:
                 saved_start, saved_end = query_bounds(STATE.get("day", ""), STATE.get("start", ""),
                                                       STATE.get("end", ""), text_input_clock, timestamp_ms)
@@ -442,7 +496,8 @@ class App:
         first = datetime.fromtimestamp(archive.segments[0].start, LOCAL_TZ)
         last = datetime.fromtimestamp(archive.segments[-1].end, LOCAL_TZ)
         named = sum(bool(point.description) for point in archive.points)
-        medium = "ZIP" if archive.path.is_file() else "目录"
+        medium = (f"跨天拼接（{len(archive.parts)} 个归档）" if archive.parts
+                  else ("ZIP" if archive.path.is_file() else "目录"))
         self.source_info.set(f"{medium}  ·  {len(archive.points):,} 个测点  ·  已关联名称 {named:,}  ·  "
                              f"{len(archive.segments)} 个分段  ·  "
                              f"{first:%Y-%m-%d %H:%M:%S} 至 {last:%Y-%m-%d %H:%M:%S}")
@@ -537,8 +592,11 @@ class App:
         self.show_point(row)
         if point.name in self.selected:
             self.selected.remove(point.name)
+            self.selected_order = [name for name in self.selected_order if name != point.name]
         else:
             self.selected.add(point.name)
+            if point.name not in self.selected_order:
+                self.selected_order.append(point.name)
         if self.selected_only.get() and point.name not in self.selected:
             self.filtered.remove(int(row))
             self.render_points(preserve_scroll=True)
@@ -552,18 +610,117 @@ class App:
         if self.search_pending is not None:
             self.reset_filter()
         if self.archive:
-            self.selected.update(self.archive.points[index].name for index in self.filtered)
+            for index in self.filtered:
+                name = self.archive.points[index].name
+                if name not in self.selected:
+                    self.selected.add(name)
+                    self.selected_order.append(name)
             self.render_points(preserve_scroll=True)
 
     def clear_points(self):
         self.selected.clear()
+        self.selected_order.clear()
         self.reset_filter()
+
+    def refresh_group_choices(self):
+        names = sorted(self.point_groups)
+        self.group_combo.configure(values=names)
+        if self.group_name.get() not in self.point_groups:
+            self.group_name.set(names[0] if names else "")
+
+    def save_point_group(self):
+        if not self.selected:
+            messagebox.showinfo("保存测点组", "请先勾选至少一个测点，再保存为常用测点组。", parent=self.root)
+            return
+        initial = self.group_name.get().strip()
+        name = simpledialog.askstring("保存常用测点组", "请输入测点组名称（同名将覆盖）：",
+                                      initialvalue=initial, parent=self.root)
+        if name is None:
+            return
+        name = name.strip()
+        if not name:
+            messagebox.showerror("保存测点组", "测点组名称不能为空。", parent=self.root)
+            return
+        ordered = [tag for tag in self.selected_order if tag in self.selected]
+        remaining = [tag for tag in sorted(self.selected) if tag not in ordered]
+        self.point_groups[name] = ordered + remaining
+        save_point_groups(self.point_groups)
+        self.group_name.set(name)
+        self.refresh_group_choices()
+        self.status.set(f"已保存测点组「{name}」（共 {len(self.point_groups[name])} 个测点）")
+
+    def apply_point_group(self, group_name=None):
+        name = (group_name if group_name is not None else self.group_name.get()).strip()
+        tags = self.point_groups.get(name)
+        if not tags:
+            return
+        if self.archive is None:
+            messagebox.showinfo("应用测点组", "请先加载历史数据，再应用测点组。", parent=self.root)
+            return
+        available = {point.name for point in self.archive.points}
+        matched = [tag for tag in tags if tag in available]
+        missing = len(tags) - len(matched)
+        if not matched:
+            messagebox.showwarning("应用测点组", f"测点组「{name}」中的测点在当前归档中均未找到。", parent=self.root)
+            return
+        self.selected = set(matched)
+        self.selected_order = list(matched)
+        self.render_points(preserve_scroll=True)
+        note = f"（{missing} 个不在当前归档）" if missing else ""
+        self.status.set(f"已应用测点组「{name}」：选中 {len(matched)} 个测点{note}")
+
+    def delete_point_group(self):
+        name = self.group_name.get().strip()
+        if not name or name not in self.point_groups:
+            return
+        if not messagebox.askyesno("删除测点组", f"确定删除常用测点组「{name}」吗？", parent=self.root):
+            return
+        del self.point_groups[name]
+        save_point_groups(self.point_groups)
+        self.group_name.set("")
+        self.refresh_group_choices()
+        self.status.set(f"已删除测点组「{name}」")
+
+    def apply_chart_range(self):
+        if self.chart.view is None:
+            messagebox.showinfo("套用缩放时段", "请先查询历史曲线并拖动选区或滚轮缩放，再套用当前视窗时段。", parent=self.root)
+            return
+        left, right = self.chart.view
+        day_text, start_text, end_text = format_range_fields(left, right, LOCAL_TZ)
+        self.day.set(day_text)
+        self.start.set(start_text)
+        self.end.set(end_text)
+        self.status.set(f"已套用当前曲线视窗时段：{day_text} {start_text} 至 {end_text}")
+
+    def send_to_identification(self):
+        if self.archive is None:
+            messagebox.showinfo("送入模型辨识", "请先加载历史数据并勾选 2 个测点。", parent=self.root)
+            return
+        if len(self.selected) != 2:
+            messagebox.showinfo("送入模型辨识",
+                                f"请先在左侧测点列表中勾选 2 个测点（当前已选 {len(self.selected)} 个），"
+                                "分别作为控制量 x 和被控量 y。", parent=self.root)
+            return
+        by_name = {point.name: point for point in self.archive.points}
+        ordered = [by_name[tag] for tag in self.selected_order if tag in self.selected and tag in by_name]
+        for point in self.archive.points:
+            if point.name in self.selected and point not in ordered:
+                ordered.append(point)
+        if self.chart.view is not None and self.chart.view != self.chart.home:
+            range_fields = format_range_fields(*self.chart.view, LOCAL_TZ)
+            range_note = "当前曲线缩放时段"
+        else:
+            range_fields = (self.day.get(), self.start.get(), self.end.get())
+            range_note = "当前查询时段"
+        self.identification.receive_from_history(ordered[0], ordered[1], range_fields)
+        self.tabs.select(self.identification)
+        self.status.set(f"已将 2 个测点与{range_note}送入模型辨识（如 x/y 顺序相反可点击「互换 x/y」）")
 
     def current_archive(self):
         if self.archive is None:
             raise ValueError("请先加载历史数据")
-        entered = self.source.get().strip().strip('"')
-        if not entered or Path(entered).resolve() != self.archive.path or KINDS[self.kind.get()] != self.archive.kind:
+        entered = tuple(p.resolve() for p in parse_source_paths(self.source.get()))
+        if not entered or entered != archive_source_key(self.archive) or KINDS[self.kind.get()] != self.archive.kind:
             raise ValueError("数据来源或数据类型有变动，请点击「加载数据」")
         return self.archive
 
@@ -583,16 +740,20 @@ class App:
 
         def done(payload):
             resolved, result = payload
-            switched = resolved.path != archive.path
+            stitched = bool(resolved.parts)
+            switched = (not stitched) and resolved.path != archive.path
             if switched:
                 self.loaded_source(resolved)
                 for variable, value in zip((self.day, self.start, self.end), span):
                     variable.set(value)
                 self.selected = set(names)
+                self.selected_order = list(names)
                 self.search.set(search)
                 self.reset_filter()
             on_success(result)
-            if switched:
+            if stitched:
+                self.status.set(f"已跨天拼接 {archive_label(resolved)} · " + self.status.get())
+            elif switched:
                 self.status.set(f"已按查询日期切换到 {resolved.path.name} · " + self.status.get())
 
         self.run_job(label, work, done)
@@ -671,10 +832,10 @@ class App:
             archive, names, start, end = self.parameters()
             if not names:
                 raise ValueError("请勾选要导出的测点，或使用「全选筛选结果」")
-            validate_archive_range(archive, start, end)
+            target_archive = archive_for_period(archive, names, start, end, threading.Event())
             step = sampling_interval(self.interval.get().strip())
             fmt = self.format.get().lower()
-            quality = archive.kind == "analog" and self.quality.get()
+            quality = target_archive.kind == "analog" and self.quality.get()
             output_text = self.output.get().strip().strip('"')
             output = Path(output_text).expanduser() if output_text else self.suggested_output()
             if not output.suffix:
@@ -697,7 +858,7 @@ class App:
             return
 
         try:
-            rows, columns, cells, size = export_estimate(archive, names, start, end, step, quality)
+            rows, columns, cells, size = export_estimate(target_archive, names, start, end, step, quality)
             target_folder = output.parent
             while not target_folder.exists():
                 target_folder = target_folder.parent

@@ -52,6 +52,42 @@ def save_state(values):
     except OSError:
         logger.exception("Could not save preferences")
 
+
+def load_point_groups():
+    raw = read_json(STATE_FOLDER / "point_groups.json")
+    groups = {}
+    for name, tags in raw.items():
+        if isinstance(name, str) and name.strip() and isinstance(tags, list):
+            cleaned = [tag for tag in tags if isinstance(tag, str) and tag]
+            if cleaned:
+                groups[name.strip()] = cleaned
+    return groups
+
+
+def save_point_groups(groups):
+    target = STATE_FOLDER / "point_groups.json"
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=STATE_FOLDER, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(groups, stream, ensure_ascii=False, indent=2)
+        temporary.replace(target)
+    except OSError:
+        logger.exception("Could not save point groups")
+
+
+def format_range_fields(start_ms, end_ms, local_tz):
+    start_dt = datetime.fromtimestamp(start_ms / 1000, local_tz)
+    end_dt = datetime.fromtimestamp(end_ms / 1000, local_tz)
+    day_text = start_dt.date().isoformat()
+    start_text = start_dt.strftime("%H:%M:%S")
+    if start_ms % 1000:
+        start_text += f".{start_ms % 1000:03d}"
+    end_fmt = "%Y-%m-%d %H:%M:%S" if end_dt.date() != start_dt.date() else "%H:%M:%S"
+    end_text = end_dt.strftime(end_fmt)
+    if end_ms % 1000:
+        end_text += f".{end_ms % 1000:03d}"
+    return day_text, start_text, end_text
+
 def query_bounds(day_text, start_text, end_text, parse_clock, to_ms):
     try:
         day = date.fromisoformat(day_text.strip())
